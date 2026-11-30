@@ -1,0 +1,14 @@
+[server]
+maxUploadSize = 4096
+headless = true
+folderWatchBlacklist = ["workspace", ".venv", "tests", "docs"]
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "dark"
+primaryColor = "#7C5CFF"
