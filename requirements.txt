@@ -1,0 +1,8 @@
+faster-whisper>=1.1,<2
+# faster-whisper 1.2.x passes an argument PyAV 17+ no longer accepts.
+av>=12,<17
+opencv-python>=4.8
+numpy>=1.24
+openai>=1.30
+streamlit>=1.40
+psutil>=5.9
