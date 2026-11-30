@@ -34,7 +34,7 @@ def test_spanish_locale_renders():
 
 def test_language_switch_keeps_user_input():
     at = AppTest.from_file(APP, default_timeout=60).run()
-    at.radio(key="video_source").set_value("local").run()
+    at.radio(key="video_source_en").set_value("local").run()
     at.text_input(key="local_path").input("missing.mp4").run()
     at.selectbox(key="template").select("Step-by-step tutorial").run()
     at.text_area(key="prompt").input("My edited prompt").run()
@@ -44,7 +44,7 @@ def test_language_switch_keeps_user_input():
 
     assert not at.exception
     assert at.radio(key="ui_lang_radio").label == "Idioma"
-    assert at.radio(key="video_source").value == "local"
+    assert at.radio(key="video_source_es-ES").value == "local"
     assert at.text_input(key="local_path").value == "missing.mp4"
     assert at.selectbox(key="template").value == "Tutorial paso a paso"
     assert at.text_area(key="prompt").value == "My edited prompt"

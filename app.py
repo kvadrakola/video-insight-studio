@@ -142,7 +142,7 @@ def sidebar() -> dict:
                      cuda=_t("sidebar.cuda_yes") if hw.cuda_usable else _t("sidebar.cuda_no"))
         st.markdown(
             f"<div class='vis-muted'>{_t('sidebar.hw_line', cpu=hw.cpu_cores, ram=hw.ram_gb)}<br>"
-            f"GPU: {gpu}</div>",
+            f"{gpu}</div>",
             unsafe_allow_html=True,
         )
         for note in hw.notes:
@@ -337,7 +337,8 @@ def main() -> None:
         st.markdown("#### " + _t("main.video_section"))
         source_labels = {"upload": _t("main.source_upload"), "local": _t("main.source_local")}
 
-        # Radio state is stored as the translated label, so keep a stable ID to survive language switches.
+        # Radio state is stored as the translated label, so a language switch needs a fresh widget
+        # seeded from a stable ID; otherwise the browser shows no option selected.
         sources = ["upload", "local"]
         source = st.radio(
             "Source",
@@ -346,7 +347,7 @@ def main() -> None:
             format_func=source_labels.get,
             horizontal=True,
             label_visibility="collapsed",
-            key="video_source",
+            key=f"video_source_{_locale()}",
         )
         st.session_state["video_source_id"] = source
         upload, local_path = None, ""
