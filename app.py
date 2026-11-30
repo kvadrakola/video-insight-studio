@@ -18,40 +18,29 @@ from video_insight_studio.core import analyzer as uva
 from video_insight_studio.core.redact import redact_secrets
 from video_insight_studio.core.transcriber import WHISPER_MODELS
 from video_insight_studio.hardware import detect_hardware, recommend_whisper
+from video_insight_studio.i18n import (
+    DEFAULT_LOCALE,
+    PROMPT_TEMPLATE_IDS,
+    PROMPT_TEMPLATES,
+    PROVIDER_COST_KEYS,
+    locale_display_options,
+    progress_bar_label,
+    resolve_locale,
+    stage_key,
+    template_id_from_label,
+    template_options,
+    translate,
+    translate_analyzer_message,
+    translate_hardware_note,
+    translate_pipeline_note,
+    whisper_reason,
+)
 from video_insight_studio.pipeline import STAGES, PipelineOptions, new_run_dir, run_pipeline
 from video_insight_studio.providers import PROVIDERS, TEXT_PROVIDERS, VISION_PROVIDERS, build_config, env_key
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT / "workspace"
 VIDEO_TYPES = ["mp4", "mkv", "mov", "webm", "avi", "m4v", "flv", "wmv", "mpeg", "mpg"]
-
-STAGE_LABELS = {
-    "transcribe": "1. Transcription (Faster-Whisper)",
-    "frames": "2. Keyframe extraction",
-    "vision": "3. Visual analysis",
-    "synthesis": "4. AI analysis with your prompt",
-    "report": "5. Report",
-}
-
-PROMPT_TEMPLATES = {
-    "Custom (write your own)": "",
-    "Executive summary": (
-        "Write an executive summary of this video: the main topic, the key arguments and evidence, "
-        "the conclusions, and the 5 most important takeaways. Refer to what is shown on screen where it matters."),
-    "Meeting minutes & action items": (
-        "Produce meeting minutes: participants (if identifiable), agenda topics, decisions made, open questions, "
-        "and a table of action items with owner, deadline and timestamp."),
-    "Step-by-step tutorial": (
-        "Turn this video into a detailed step-by-step tutorial. For each step give the timestamp, what to do, "
-        "the exact commands/settings/values shown on screen, and common pitfalls mentioned by the speaker."),
-    "YouTube content critique": (
-        "Act as a YouTube content strategist. Evaluate the hook in the first 30 seconds, pacing, visual variety, "
-        "clarity of the message and call to action. List concrete improvements with timestamps, and suggest "
-        "3 titles and 5 moments that could become Shorts."),
-    "Fact & claim extraction": (
-        "List every factual claim, number, statistic, name and date mentioned or shown, with timestamps, and "
-        "flag claims that are stated without supporting evidence in the video."),
-}
 
 CSS = """
 <style>
@@ -60,8 +49,32 @@ CSS = """
 .vis-hero p {color: #8a8f98; margin-top: .25rem;}
 .vis-card {border: 1px solid rgba(128,128,128,.25); border-radius: 12px; padding: .9rem 1.1rem; margin-bottom: .8rem;}
 .vis-muted {color: #8a8f98; font-size: .85rem;}
+.vis-lang {display: flex; gap: .5rem; align-items: center; margin-bottom: .5rem;}
 </style>
 """
+
+
+def _locale() -> str:
+    return resolve_locale(st.session_state.get("ui_locale"))
+
+
+def _t(key: str, **kwargs) -> str:
+    return translate(_locale(), key, **kwargs)
+
+
+def _show_error(err) -> None:
+    if not err:
+        return
+    if isinstance(err, tuple) and len(err) == 2:
+        key, params = err
+        if key == "error.job_failed":
+            params = dict(params)
+            params["stage"] = _t(stage_key(params["stage"]))
+        st.error(_t(key, **params))
+    elif isinstance(err, str):
+        st.error(translate_analyzer_message(_locale(), err))
+    else:
+        st.error(str(err))
 
 
 @st.cache_resource(show_spinner=False)
@@ -70,36 +83,50 @@ def _hardware():
     return hw, recommend_whisper(hw)
 
 
+def _language_selector() -> None:
+    labels, codes = locale_display_options(_locale())
+
+    # Runs before the script reruns, so the whole page (including this label) renders in the new language.
+    def _apply() -> None:
+        st.session_state["ui_locale"] = codes[labels.index(st.session_state["ui_lang_radio"])]
+
+    st.radio(_t("lang.label"), labels, index=codes.index(_locale()), horizontal=True, key="ui_lang_radio",
+             on_change=_apply)
+
+
 def _key_input(label: str, provider_name: str, key: str) -> str:
     provider = PROVIDERS[provider_name]
     if not provider.needs_key:
-        st.caption("No API key needed.")
+        st.caption(_t("key.no_api_key"))
         return ""
     from_env = env_key(provider)
-    help_text = f"Get a key: {provider.key_url}" if provider.key_url else None
+    help_text = _t("key.help_url", url=provider.key_url) if provider.key_url else None
     value = st.text_input(label, type="password", key=key, help=help_text,
-                          placeholder="Using key from .env" if from_env else "Paste your API key")
+                          placeholder=_t("key.placeholder_env") if from_env else _t("key.placeholder_paste"))
     if not value and from_env:
         var = next(n for n in provider.key_env if os.environ.get(n, "").strip())
-        st.caption(f"Using `{var}` from environment/.env")
+        st.caption(_t("key.using_env", var=var))
     elif not value:
-        st.caption("Key is kept in memory for this session only and never written to disk.")
+        st.caption(_t("key.session_only"))
     return value
 
 
 def _model_picker(label: str, provider_name: str, models: list[str], key: str) -> tuple[str, str]:
     provider = PROVIDERS[provider_name]
     base_url = ""
+    cost_key = PROVIDER_COST_KEYS.get(provider_name, "")
+    cost_note = _t(cost_key) if cost_key else provider.cost_note
     if provider.base_url is None:
-        base_url = st.text_input("Base URL", key=f"{key}_base", placeholder="https://api.openai.com/v1")
+        base_url = st.text_input(_t("model.base_url"), key=f"{key}_base", placeholder=_t("model.base_placeholder"))
         model = st.text_input(label, key=f"{key}_custom", placeholder="model-name")
     else:
-        options = models + ["Other (type a model ID)"]
+        other = _t("model.other_option")
+        options = models + [other]
         choice = st.selectbox(label, options, key=f"{key}_select")
-        model = st.text_input("Model ID", key=f"{key}_other") if choice == options[-1] else choice
+        model = st.text_input(_t("model.model_id"), key=f"{key}_other") if choice == other else choice
         if provider_name == "Ollama (local)":
-            base_url = st.text_input("Ollama URL", value=provider.base_url, key=f"{key}_base")
-    st.caption(provider.cost_note)
+            base_url = st.text_input(_t("model.ollama_url"), value=provider.base_url, key=f"{key}_base")
+    st.caption(cost_note)
     return model, base_url
 
 
@@ -107,58 +134,67 @@ def sidebar() -> dict:
     hw, rec = _hardware()
     cfg: dict = {}
     with st.sidebar:
-        st.markdown("### Hardware")
-        gpu = f"{hw.gpu_name} ({hw.vram_gb:g} GB)" if hw.gpu_name else "No NVIDIA GPU detected"
-        st.markdown(f"<div class='vis-muted'>CPU: {hw.cpu_cores} threads &nbsp;|&nbsp; RAM: {hw.ram_gb:g} GB<br>"
-                    f"GPU: {gpu} &nbsp;|&nbsp; CUDA: {'yes' if hw.cuda_usable else 'no'}</div>",
-                    unsafe_allow_html=True)
+        _language_selector()
+        st.markdown("### " + _t("sidebar.hardware"))
+        gpu = _t("sidebar.gpu_none")
+        if hw.gpu_name:
+            gpu = _t("sidebar.gpu_yes", name=hw.gpu_name, vram=hw.vram_gb,
+                     cuda=_t("sidebar.cuda_yes") if hw.cuda_usable else _t("sidebar.cuda_no"))
+        st.markdown(
+            f"<div class='vis-muted'>{_t('sidebar.hw_line', cpu=hw.cpu_cores, ram=hw.ram_gb)}<br>"
+            f"GPU: {gpu}</div>",
+            unsafe_allow_html=True,
+        )
         for note in hw.notes:
-            st.warning(note)
-        st.info(f"Recommended: **{rec.model}** on **{rec.device}** ({rec.compute_type}). {rec.reason}")
+            st.warning(translate_hardware_note(_locale(), note))
+        reason = whisper_reason(_locale(), rec, hw)
+        st.info(_t("sidebar.recommended", model=rec.model, device=rec.device, compute_type=rec.compute_type,
+                   reason=reason))
 
-        st.markdown("### Transcription")
+        st.markdown("### " + _t("sidebar.transcription"))
         labels = list(WHISPER_MODELS)
         default_label = next((k for k, v in WHISPER_MODELS.items() if v == rec.model), labels[0])
-        cfg["whisper_model"] = WHISPER_MODELS[st.selectbox("Whisper model", labels,
-                                                           index=labels.index(default_label))]
-        with st.expander("Whisper device & precision"):
+        cfg["whisper_model"] = WHISPER_MODELS[st.selectbox(_t("sidebar.whisper_model"), labels,
+                                                           index=labels.index(default_label), key="whisper_model")]
+        with st.expander(_t("sidebar.whisper_device_precision")):
             devices = ["cuda", "cpu", "auto"]
-            cfg["whisper_device"] = st.selectbox("Device", devices, index=devices.index(rec.device))
+            cfg["whisper_device"] = st.selectbox(_t("sidebar.device"), devices, index=devices.index(rec.device),
+                                                  key="whisper_device")
             ctypes = ["float16", "int8_float16", "int8", "float32", "default"]
-            cfg["whisper_compute_type"] = st.selectbox("Compute type", ctypes,
-                                                       index=ctypes.index(rec.compute_type))
-            cfg["language"] = st.text_input("Language code (blank = auto-detect)", placeholder="en, es, ru...")
+            cfg["whisper_compute_type"] = st.selectbox(_t("sidebar.compute_type"), ctypes,
+                                                       index=ctypes.index(rec.compute_type), key="whisper_compute_type")
+            cfg["language"] = st.text_input(_t("sidebar.language_code"), placeholder=_t("sidebar.language_placeholder"),
+                                            key="whisper_language")
 
-        st.markdown("### Visual analysis")
-        cfg["use_vision"] = st.toggle("Analyze video frames", value=True)
+        st.markdown("### " + _t("sidebar.visual_analysis"))
+        cfg["use_vision"] = st.toggle(_t("sidebar.analyze_frames"), value=True, key="use_vision")
         if cfg["use_vision"]:
-            vp = st.selectbox("Vision provider", VISION_PROVIDERS, key="vp")
+            vp = st.selectbox(_t("sidebar.vision_provider"), VISION_PROVIDERS, key="vp")
             cfg["vision_provider"] = vp
             cfg["vision_model"], cfg["vision_base"] = _model_picker(
-                "Vision model", vp, PROVIDERS[vp].vision_models, "vm")
-            cfg["vision_key"] = _key_input("Vision API key", vp, "vision_key")
+                _t("vision.vision_model"), vp, PROVIDERS[vp].vision_models, "vm")
+            cfg["vision_key"] = _key_input(_t("vision.api_key"), vp, "vision_key")
 
-        st.markdown("### Text analysis")
-        tp = st.selectbox("Text provider", TEXT_PROVIDERS, index=TEXT_PROVIDERS.index("DeepSeek"), key="tp")
+        st.markdown("### " + _t("sidebar.text_analysis"))
+        tp = st.selectbox(_t("sidebar.text_provider"), TEXT_PROVIDERS, index=TEXT_PROVIDERS.index("DeepSeek"), key="tp")
         cfg["text_provider"] = tp
-        cfg["text_model"], cfg["text_base"] = _model_picker("Text model", tp, PROVIDERS[tp].text_models, "tm")
-        cfg["text_key"] = _key_input("Text API key", tp, "text_key")
+        cfg["text_model"], cfg["text_base"] = _model_picker(_t("text.text_model"), tp, PROVIDERS[tp].text_models, "tm")
+        cfg["text_key"] = _key_input(_t("text.api_key"), tp, "text_key")
 
-        with st.expander("Advanced"):
-            cfg["max_frames"] = st.slider("Max keyframes", 5, 300, 60, 5,
-                                          help="Each keyframe is one vision request.")
-            cfg["sample_interval"] = st.slider("Scene sampling interval (s)", 0.5, 10.0, 2.0, 0.5)
-            cfg["ssim_threshold"] = st.slider("Duplicate threshold (SSIM)", 0.70, 0.99, 0.90, 0.01,
-                                              help="Higher keeps more similar-looking frames.")
-            cfg["vision_rpm"] = st.number_input("Vision requests per minute (0 = unlimited)", 0.0, 1000.0, 15.0,
-                                                help="15 matches typical Gemini free-tier limits.")
-            cfg["workers"] = st.number_input("Parallel vision requests", 1, 16, 2)
-            cfg["text_max_tokens"] = st.number_input("Max output tokens (text model)", 1024, 65536, 16384, 1024)
+        with st.expander(_t("sidebar.advanced")):
+            cfg["max_frames"] = st.slider(_t("sidebar.max_keyframes"), 5, 300, 60, 5,
+                                          help=_t("sidebar.max_keyframes_help"), key="max_frames")
+            cfg["sample_interval"] = st.slider(_t("sidebar.sample_interval"), 0.5, 10.0, 2.0, 0.5, key="sample_interval")
+            cfg["ssim_threshold"] = st.slider(_t("sidebar.ssim_threshold"), 0.70, 0.99, 0.90, 0.01,
+                                              help=_t("sidebar.ssim_help"), key="ssim_threshold")
+            cfg["vision_rpm"] = st.number_input(_t("sidebar.vision_rpm"), 0.0, 1000.0, 15.0,
+                                                help=_t("sidebar.vision_rpm_help"), key="vision_rpm")
+            cfg["workers"] = st.number_input(_t("sidebar.workers"), 1, 16, 2, key="workers")
+            cfg["text_max_tokens"] = st.number_input(_t("sidebar.text_max_tokens"), 1024, 65536, 16384, 1024, key="text_max_tokens")
             cfg["chunk_chars"] = st.number_input(
-                "Characters per synthesis chunk", 8000, 400000, 60000, 4000,
-                help="Larger chunks keep the whole video in one request (better answers). "
-                     "Lower it for small-context local models.")
-        st.caption(f"Video Insight Studio v{__version__}")
+                _t("sidebar.chunk_chars"), 8000, 400000, 60000, 4000, help=_t("sidebar.chunk_chars_help"),
+                key="chunk_chars")
+        st.caption(_t("sidebar.version", version=__version__))
     return cfg
 
 
@@ -190,7 +226,7 @@ class Job:
         self.secrets = tuple(c.api_key for c in (opts.vision, opts.text) if c and c.api_key and len(c.api_key) >= 8)
         self.started = time.time()
         self.current = "transcribe"
-        self.bars = {s: (0.0, STAGE_LABELS[s]) for s in STAGES}
+        self.bars = {s: (0.0, "") for s in STAGES}
         self.log: list[str] = []
         self.thread = threading.Thread(target=self._target, args=(video_path, run_dir, opts), daemon=True)
         self.thread.start()
@@ -212,20 +248,20 @@ class Job:
             if "vision progress:" in msg:
                 done, _, total = msg.split(":")[-1].strip().partition("/")
                 if done.strip().isdigit() and total.strip().isdigit() and int(total) > 0:
-                    self.bars["vision"] = (int(done) / int(total),
-                                           f"{STAGE_LABELS['vision']} - {done.strip()}/{total.strip()} frames")
+                    unit = translate(_locale(), "stage.frames_unit", done=done.strip(), total=total.strip())
+                    self.bars["vision"] = (int(done) / int(total), unit)
         else:
             for s in STAGES[:STAGES.index(stage)]:
-                self.bars[s] = (1.0, f"{STAGE_LABELS[s]} - done")
-            self.bars[stage] = (frac, f"{STAGE_LABELS[stage]} - {msg}")
+                self.bars[s] = (1.0, "")
+            self.bars[stage] = (frac, msg)
             self.current = stage
         self.log.append(f"[{time.time() - self.started:6.0f}s] {msg}")
 
 
 def _watch_job(job: Job):
     """Render live progress until the job ends. Returns the PipelineResult, or None on failure."""
-    with st.status("Analyzing video...", expanded=True) as status:
-        bars = {s: st.progress(*job.bars[s]) for s in STAGES}
+    with st.status(_t("status.analyzing"), expanded=True) as status:
+        bars = {s: st.progress(job.bars[s][0], text=progress_bar_label(_locale(), s, *job.bars[s])) for s in STAGES}
         log_box = st.empty()
         while job.running:
             try:
@@ -233,39 +269,41 @@ def _watch_job(job: Job):
             except queue.Empty:
                 continue
             for s in STAGES:
-                bars[s].progress(*job.bars[s])
+                frac, detail = job.bars[s]
+                bars[s].progress(frac, text=progress_bar_label(_locale(), s, frac, detail))
             log_box.code("\n".join(job.log[-12:]), language=None)
         job.thread.join()
         if "error" in job.outcome:
-            status.update(label=f"Failed during {STAGE_LABELS[job.current]}", state="error", expanded=True)
+            status.update(label=_t("status.failed_stage", stage=_t(stage_key(job.current))), state="error",
+                          expanded=True)
             err = job.outcome["error"]
-            st.session_state["error"] = (f"Failed during {STAGE_LABELS[job.current]}: " +
-                                         redact_secrets(f"{type(err).__name__}: {err}", extra_secrets=job.secrets))
+            detail = redact_secrets(f"{type(err).__name__}: {err}", extra_secrets=job.secrets)
+            st.session_state["error"] = ("error.job_failed", {"stage": job.current, "detail": detail})
             return None
-        status.update(label=f"Done in {(time.time() - job.started) / 60:.1f} min", state="complete",
+        status.update(label=_t("status.done_min", minutes=(time.time() - job.started) / 60), state="complete",
                       expanded=False)
     return job.outcome["result"]
 
 
 def results(res) -> None:
     analysis_md = res.report_md.read_text(encoding="utf-8")
-    st.success(f"Report saved to `{res.run_dir}`")
+    st.success(_t("results.saved", path=res.run_dir))
     for note in res.notes:
-        st.warning(note)
+        st.warning(translate_pipeline_note(_locale(), note))
     c1, c2, c3, c4 = st.columns(4)
-    c1.download_button("Report (.md)", analysis_md, file_name=res.report_md.name, mime="text/markdown",
+    c1.download_button(_t("btn.report_md"), analysis_md, file_name=res.report_md.name, mime="text/markdown",
                        use_container_width=True, type="primary")
-    c2.download_button("Data (.json)", res.report_json.read_bytes(), file_name=res.report_json.name,
+    c2.download_button(_t("btn.report_json"), res.report_json.read_bytes(), file_name=res.report_json.name,
                        mime="application/json", use_container_width=True)
-    c3.download_button("Transcript (.json)", res.transcript_json.read_bytes(), file_name=res.transcript_json.name,
+    c3.download_button(_t("btn.transcript_json"), res.transcript_json.read_bytes(), file_name=res.transcript_json.name,
                        mime="application/json", use_container_width=True)
-    c4.download_button("Report + frames (.zip)", res.bundle_zip.read_bytes(), file_name=res.bundle_zip.name,
+    c4.download_button(_t("btn.bundle_zip"), res.bundle_zip.read_bytes(), file_name=res.bundle_zip.name,
                        mime="application/zip", use_container_width=True)
 
     data = json.loads(res.report_json.read_text(encoding="utf-8"))
-    tab_a, tab_t, tab_r = st.tabs(["Analysis", "Timeline", "Full report (Markdown)"])
+    tab_a, tab_t, tab_r = st.tabs([_t("tab.analysis"), _t("tab.timeline"), _t("tab.full_report")])
     with tab_a:
-        st.markdown(data.get("analysis") or "_No analysis text._")
+        st.markdown(data.get("analysis") or _t("tab.no_analysis"))
     with tab_t:
         for item in data["timeline"]:
             frame = res.run_dir / "frames" / item["frame"]
@@ -274,55 +312,80 @@ def results(res) -> None:
                 cols[0].image(str(frame), caption=f"{uva.fmt_ts(item['start'])} - {uva.fmt_ts(item['end'])}")
             visual = item.get("visual") or {}
             speech = " ".join(s["text"] for s in item["speech"])
-            cols[1].markdown(f"**Shown:** {visual.get('visual_elements') or visual.get('error') or '-'}")
-            cols[1].markdown(f"**Said:** {speech or '_(no speech)_'}")
+            cols[1].markdown(f"{_t('timeline.shown')} {visual.get('visual_elements') or visual.get('error') or '-'}")
+            cols[1].markdown(f"{_t('timeline.said')} {speech or _t('timeline.no_speech')}")
     with tab_r:
         st.code(analysis_md, language="markdown")
 
 
 def main() -> None:
-    st.set_page_config(page_title="Video Insight Studio", page_icon="🎬", layout="wide")
+    if "ui_locale" not in st.session_state:
+        st.session_state["ui_locale"] = DEFAULT_LOCALE
+
+    st.set_page_config(page_title=_t("app.page_title"), page_icon="🎬", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
     uva.load_dotenv(ROOT / ".env")
     cfg = sidebar()
 
-    st.markdown("<div class='vis-hero'><h1>Video Insight Studio</h1>"
-                "<p>Transcribe, look at and reason about any video, guided by your own prompt.</p></div>",
-                unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='vis-hero'><h1>{_t('app.title')}</h1><p>{_t('app.tagline')}</p></div>",
+        unsafe_allow_html=True,
+    )
 
     left, right = st.columns([1, 1], gap="large")
     with left:
-        st.markdown("#### 1. Video")
-        source = st.radio("Source", ["Upload a file", "Local file path"], horizontal=True,
-                          label_visibility="collapsed")
+        st.markdown("#### " + _t("main.video_section"))
+        source_labels = {"upload": _t("main.source_upload"), "local": _t("main.source_local")}
+
+        # Radio state is stored as the translated label, so keep a stable ID to survive language switches.
+        sources = ["upload", "local"]
+        source = st.radio(
+            "Source",
+            sources,
+            index=sources.index(st.session_state.get("video_source_id", "upload")),
+            format_func=source_labels.get,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="video_source",
+        )
+        st.session_state["video_source_id"] = source
         upload, local_path = None, ""
-        if source == "Upload a file":
-            upload = st.file_uploader("Video file", type=VIDEO_TYPES, label_visibility="collapsed")
+        if source == "upload":
+            upload = st.file_uploader(_t("main.video_file"), type=VIDEO_TYPES, label_visibility="collapsed",
+                                      key="upload")
         else:
-            local_path = st.text_input("Path to a video on this computer",
-                                       placeholder=r"D:\Videos\lecture.mp4",
-                                       help="Avoids copying large files through the browser.")
+            local_path = st.text_input(
+                _t("main.local_path"),
+                placeholder=_t("main.local_path_placeholder"),
+                help=_t("main.local_path_help"),
+                key="local_path",
+            )
     with right:
-        st.markdown("#### 2. What do you want to know?")
-        template = st.selectbox("Start from a template", list(PROMPT_TEMPLATES), key="template")
-        if st.session_state.get("_template") != template:
-            st.session_state["_template"] = template
-            if PROMPT_TEMPLATES[template]:
-                st.session_state["prompt"] = PROMPT_TEMPLATES[template]
-        prompt = st.text_area("Analysis prompt", key="prompt", height=170,
-                              placeholder="e.g. Which tools does the presenter demo, and what are the exact "
-                                          "steps and settings shown on screen?")
+        st.markdown("#### " + _t("main.prompt_section"))
+        if "template_id" not in st.session_state:
+            st.session_state["template_id"] = "custom"
+        t_labels = template_options(_locale())
+        try:
+            t_index = PROMPT_TEMPLATE_IDS.index(st.session_state["template_id"])
+        except ValueError:
+            t_index = 0
+        picked_label = st.selectbox(_t("main.template_label"), t_labels, index=t_index, key="template")
+        picked_id = template_id_from_label(picked_label)
+        if st.session_state.get("template_id") != picked_id:
+            st.session_state["template_id"] = picked_id
+            if PROMPT_TEMPLATES[picked_id]:
+                st.session_state["prompt"] = PROMPT_TEMPLATES[picked_id]
+        prompt = st.text_area(_t("main.prompt_label"), key="prompt", height=170, placeholder=_t("main.prompt_placeholder"))
 
     job = st.session_state.get("job")
     if job is not None:
-        # The progress panel takes the button's place so no stale button lingers during the run.
         res = _watch_job(job)
         st.session_state.pop("job", None)
         if res:
             st.session_state["result"] = res
         st.rerun()
 
-    if st.button("Analyze video", type="primary", use_container_width=True):
+    if st.button(_t("btn.analyze"), type="primary", use_container_width=True):
         video_path = None
         if upload is not None:
             run_dir = new_run_dir(WORKSPACE, upload.name)
@@ -332,28 +395,27 @@ def main() -> None:
         elif local_path.strip():
             candidate = Path(local_path.strip().strip('"'))
             if not candidate.is_file():
-                st.error(f"File not found: {candidate}")
+                st.error(_t("error.file_not_found", path=candidate))
                 return
             run_dir = new_run_dir(WORKSPACE, candidate.name)
             video_path = candidate
         if video_path is None:
-            st.error("Add a video first.")
+            st.error(_t("error.no_video"))
             return
         if not prompt.strip():
-            st.error("Write an analysis prompt (or pick a template).")
+            st.error(_t("error.no_prompt"))
             return
         try:
             opts = _options(cfg, prompt)
         except uva.AnalyzerError as exc:
-            st.error(str(exc))
+            st.error(translate_analyzer_message(_locale(), str(exc)))
             return
         st.session_state.pop("result", None)
         st.session_state.pop("error", None)
         st.session_state["job"] = Job(video_path, run_dir, opts)
         st.rerun()
 
-    if st.session_state.get("error"):
-        st.error(st.session_state["error"])
+    _show_error(st.session_state.get("error"))
 
     if st.session_state.get("result"):
         st.divider()
